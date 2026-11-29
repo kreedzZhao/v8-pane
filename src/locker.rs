@@ -204,6 +204,7 @@ impl Drop for SharedIsolateInner {
         &isolate,
       );
       isolate.dispose();
+      Isolate::mark_v8_disposed(annex_ptr);
       Isolate::finish_annex_dispose(annex_ptr);
     }
   }

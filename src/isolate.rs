@@ -1188,6 +1188,11 @@ impl Isolate {
     }
   }
 
+  /// Record that V8's C++ `Isolate::Dispose()` has completed for this annex.
+  pub(crate) unsafe fn mark_v8_disposed(annex_ptr: *mut IsolateAnnex) {
+    unsafe { (*annex_ptr).isolate_handle.mark_v8_disposed() };
+  }
+
   /// Free the annex allocation after V8's final teardown.
   ///
   /// Drains any guaranteed finalizers V8's teardown GC may have
@@ -1215,6 +1220,7 @@ impl Isolate {
     let (annex_ptr, create_param_allocations) =
       unsafe { self.prepare_annex_for_dispose() };
     unsafe { Self::run_remaining_guaranteed_finalizers(annex_ptr) };
+    unsafe { (*annex_ptr).isolate_handle.mark_v8_disposed() };
     let taken_annex =
       self.take_data_internal(Self::ANNEX_SLOT) as *mut IsolateAnnex;
     debug_assert_eq!(taken_annex, annex_ptr);
@@ -2596,6 +2602,7 @@ pub(crate) struct IsolateHandleInner {
   // `Mutex::data_ptr()` is stabilized.
   isolate: UnsafeCell<*mut RealIsolate>,
   isolate_mutex: Mutex<()>,
+  v8_disposed: std::sync::atomic::AtomicBool,
 }
 
 unsafe impl Send for IsolateHandleInner {}
@@ -2630,6 +2637,7 @@ impl IsolateHandle {
     let inner = Arc::new(IsolateHandleInner {
       isolate: UnsafeCell::new(isolate.as_real_ptr()),
       isolate_mutex: Mutex::new(()),
+      v8_disposed: std::sync::atomic::AtomicBool::new(false),
     });
     Self(inner)
   }
@@ -2639,6 +2647,23 @@ impl IsolateHandle {
     let _lock = self.0.isolate_mutex.lock().unwrap();
     // SAFETY: mutex lock is held
     unsafe { *self.0.isolate.get() = null_mut() }
+  }
+
+  /// Mark that V8's C++ `Isolate::Dispose()` has completed and no further
+  /// GC/weak callbacks or global-handle operations may touch this isolate.
+  pub(crate) fn mark_v8_disposed(&self) {
+    self
+      .0
+      .v8_disposed
+      .store(true, std::sync::atomic::Ordering::Release);
+  }
+
+  /// Whether V8's C++ `Isolate::Dispose()` has completed.
+  pub(crate) fn is_v8_disposed(&self) -> bool {
+    self
+      .0
+      .v8_disposed
+      .load(std::sync::atomic::Ordering::Acquire)
   }
 
   /// Access the isolate, if it hasn't yet been disposed of.
@@ -2955,6 +2980,7 @@ impl Drop for OwnedIsolate {
       // embedder code resolves normally instead of panicking on a null
       // slot.
       self.dispose();
+      (*annex_ptr).isolate_handle.mark_v8_disposed();
       // Drain finalizers V8 may have registered during teardown, then free
       // the annex allocation. V8 has fully disposed the isolate, so its
       // embedder data storage no longer exists and `ANNEX_SLOT` needs no

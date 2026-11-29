@@ -1157,16 +1157,34 @@ impl<T> Drop for Weak<T> {
       false
     };
 
-    if let Some(data) = self.get_pointer() {
-      // If the pointer is not None, the first pass callback hasn't been
-      // called yet, and resetting will prevent it from being called.
+    let raw_ptr = if !self.isolate_handle.is_v8_disposed() {
+      self.data.as_ref().and_then(|d| d.pointer.get())
+    } else {
+      None
+    };
+
+    if let Some(data) = raw_ptr {
+      // The C++ v8::Isolate has not yet finished `Dispose()`, so V8's
+      // teardown GC may still fire `first_pass_callback` with `weak_data`
+      // unless we reset the global handle here (even when `isolate_handle`
+      // was already marked disposed by `prepare_annex_for_dispose()`).
       unsafe { v8__Global__Reset(data.cast().as_ptr()) };
       remove_finalizer(self.data.as_ref().unwrap().finalizer_id);
     } else if let Some(weak_data) = self.data.take() {
       // The second pass callback removes the finalizer, so if there is one,
       // the second pass hasn't yet run, and WeakData will have to be alive.
       // In that case we leak the WeakData but remove the finalizer.
-      if remove_finalizer(weak_data.finalizer_id) {
+      // When `isolate_handle` is already disposed before `v8::Isolate::Dispose()`
+      // has completed, we cannot consult `finalizer_map` via `isolate_handle`,
+      // so conservatively keep `WeakData` alive for `second_pass_callback` when
+      // a finalizer was registered.
+      let isolate_ptr_is_null =
+        unsafe { self.isolate_handle.get_isolate_ptr() }.is_null();
+      let needs_leak = remove_finalizer(weak_data.finalizer_id)
+        || (isolate_ptr_is_null
+          && !self.isolate_handle.is_v8_disposed()
+          && weak_data.finalizer_id.is_some());
+      if needs_leak {
         weak_data.weak_dropped.set(true);
         Box::leak(weak_data);
       }
